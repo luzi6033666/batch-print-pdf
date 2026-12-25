@@ -1,0 +1,32 @@
+name: 遇到问题
+description: 打不出来、打错了、报错或没有反应
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你做了什么，结果怎样，本来应该怎样。截图或打印结果的照片很有帮助，请先遮住个人信息。
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: 系统版本
+      placeholder: 例如 deepin 25、UOS 专业版 1076
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      placeholder: 例如 1.3.0
+  - type: input
+    id: printer
+    attributes:
+      label: 打印机型号
+  - type: textarea
+    id: output
+    attributes:
+      label: 终端输出
+      description: 没反应或报错时，在终端运行 batch-print-pdf 文件.pdf，把输出贴在这里。
+      render: text

@@ -1,0 +1,9 @@
+name: 功能建议
+description: 希望增加或改进的地方
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你想要什么，在什么情况下会用到
+    validations:
+      required: true

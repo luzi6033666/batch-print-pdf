@@ -1,0 +1,84 @@
+# batch-print-pdf —— Deepin 批量打印 PDF 工具
+
+解决 Deepin 文件管理器不支持多选 PDF 右键打印的问题。
+
+## 工作原理
+
+1. 在文件管理器里多选 PDF
+2. 右键 → 打开方式 → **批量打印 PDF**
+3. 工具把选中的 PDF 用 `pdfunite` 合并成一份临时 PDF
+4. 弹出**一次** GTK 打印对话框，可选打印机/页面范围/份数
+5. 确定后送 CUPS 打印队列，临时文件自动清理
+
+## 安装
+
+把整个目录 `scp` 到 Deepin 机器后：
+
+```bash
+cd deepin-batch-print
+bash install.sh
+```
+
+脚本会自动：
+- 检查并 apt 安装依赖（`poppler-utils`、`python3-gi`、`gir1.2-gtk-3.0`、`gir1.2-poppler-0.18`）
+- 安装 `/usr/local/bin/batch-print-pdf`
+- 安装 `/usr/share/applications/batch-print-pdf.desktop`
+- 刷新 desktop 数据库
+
+## 使用
+
+**文件管理器里：** 多选 PDF → 右键 → 打开方式 → 选 "批量打印 PDF"
+（第一次用在 "其他应用程序" 里找；可以勾 "设为默认" 以后更方便）
+
+**命令行：** `batch-print-pdf 1.pdf 2.pdf 3.pdf`
+
+### 缩放策略（--fit-mode）
+
+新增 `--fit-mode` 选项，控制每份 PDF 在目标 A4 纸张上的缩放方式：
+
+| 模式 | 说明 | 适用场景 |
+|---|---|---|
+| `contain` | **默认**，完整显示，按 `min` 缩放（内容全部可见，可能留白边） | 发票/合同等需要完整内容 |
+| `cover` | 铺满，按 `max` 缩放（内容填满整页，可能轻微裁切） | 追求满版效果、不想有白边 |
+
+```bash
+# 默认 contain：完整显示，内容不裁切
+batch-print-pdf --fit-mode contain 1.pdf 2.pdf
+
+# cover：铺满 A4，可能裁切边缘
+batch-print-pdf --fit-mode cover 1.pdf 2.pdf
+```
+
+### 内容朝向（--content-orient）
+
+输出永远是单一 A4 尺寸（横纸或竖纸），所以内容朝向跟纸张方向不一致的页会被
+**旋转 90° 后缩入**，从而铺满纸张。
+
+朝向默认自动判断：取每页的视觉尺寸（考虑页面自带的 `/Rotate`）做多页投票。
+扫描件等探测不准时可以逐份手动指定：
+
+```bash
+# 强制 b.pdf 按横版内容排版
+batch-print-pdf --fit a4-landscape --content-orient b.pdf:landscape *.pdf
+
+# 多份指定：逗号分隔或重复传参
+batch-print-pdf --content-orient "a.pdf:landscape,b.pdf:auto" *.pdf
+```
+
+取值 `auto`（默认，自动判断）| `portrait` | `landscape`（强制）。`FILE` 是
+basename，不带路径。GUI 对话框里每份文件后面的下拉等价于这个选项。
+
+## 卸载
+
+```bash
+sudo rm /usr/local/bin/batch-print-pdf
+sudo rm /usr/share/applications/batch-print-pdf.desktop
+sudo update-desktop-database /usr/share/applications
+```
+
+## 故障排查
+
+- **右键菜单看不到**：关掉文件管理器再开；或看 `ls /usr/share/applications/batch-print-pdf.desktop` 是否存在
+- **点击后没反应**：终端跑 `batch-print-pdf ~/test.pdf` 看报错
+- **对话框弹不出**：检查 `python3 -c "import gi; from gi.repository import Gtk"` 是否报错
+- **合并失败**：确认 `pdfunite` 能跑；或装 `ghostscript` 作为备选

@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+# Refresh desktop database so the "Open With" entry shows up immediately.
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+
+# Refresh MIME cache for good measure.
+if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+fi
+
+# Refresh icon cache so the app icon shows up in launchers / file managers.
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+
+exit 0

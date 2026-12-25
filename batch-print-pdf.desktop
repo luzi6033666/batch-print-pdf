@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=批量打印 PDF
+Name[en]=Batch Print PDF
+Comment=合并选中的 PDF 文件并打印（只弹一次对话框）
+Comment[en]=Merge selected PDFs and print with a single dialog
+Exec=/usr/bin/batch-print-pdf %F
+Icon=batch-print-pdf
+Terminal=false
+Categories=Utility;Office;
+MimeType=application/pdf;
+NoDisplay=false
+StartupNotify=false

@@ -1,0 +1,1131 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+batch-print-pdf: 批量打印 PDF 工具
+
+用法:
+    batch-print-pdf [选项] file1.pdf file2.pdf ...
+
+选项:
+    --fit a4-landscape       全部输出到 A4 横纸 (内容铺满)
+    --fit a4-portrait        全部输出到 A4 竖纸 (内容铺满, 默认)
+    --fit none               不重排版, 保持原始页面尺寸
+                             (注意: 各 PDF 尺寸不一时打印机驱动可能裁切)
+    --fit-mode contain|cover  缩放策略: contain (默认) 完整显示, 页面完整留白;
+                              cover 铺满整张纸 (可能轻微裁切). 例:
+                             --fit-mode cover
+    --content-orient FILE:DIR  逐份指定"内容朝向" (auto | portrait | landscape):
+                             auto (默认) 按每页实际的视觉朝向自动判断;
+                             portrait/landscape 强制整份按该朝向排版. 与全局
+                             纸张方向 (--fit) 不一致时旋转 90° 铺满纸张, 收到
+                             的纸需要转着看. 可重复或逗号分隔, 例:
+                             --content-orient a.pdf:landscape
+                             --content-orient "a.pdf:landscape,b.pdf:auto"
+                             FILE 是 basename, 不带路径
+    --no-merge               单文件打印场景, 跳过合并
+    --duplex                 双面打印模式: 奇数页的输入文件后自动补 1 张空白页,
+                             避免下一份的首页粘到上一份末页的反面 (默认关)
+    --manual-duplex          手动双面 (打印机不能自动翻面时用): 先打所有正面, 提示把纸
+                             放回纸盒, 再打反面. 同样会补空白页
+    --insert-blank-after N   在合并后的第 N 页之后插入 1 张空白页;
+                             可重复或逗号分隔, 例: --insert-blank-after 5,12
+                             页号是合并(且 duplex 处理)后的最终全局页号
+    --no-options-dialog      强制跳过 GUI 选项对话框 (脚本/自动化场景)
+
+GUI 行为:
+    桌面端右键调用 (无任何 --xxx 选项) 时会先弹一个 GTK 选项对话框,
+    顶部选全局纸张方向, 中间是文件列表 (可调顺序 + 每份指定内容朝向),
+    再往下是双面/插页选项. 上次的选择会记到 ~/.config/batch-print-pdf/last.json.
+    命令行里只要传过任意 --xxx 选项 (或 --no-options-dialog) 就直接跳过对话框.
+
+设计原则:
+    最终输出的 PDF 永远是单一 A4 尺寸, 打印机绝不会因为页面尺寸混排而裁切.
+    "纸张方向" = 打印机送进去的纸是竖是横; "内容朝向" = 该份 PDF 内容希望
+    被怎样阅读. 两者不一致时旋转 90° 适配纸张.
+
+行为:
+    [GUI 选项对话框] -> 合并 PDF -> [duplex/手动插入空白页] -> 重排版到 A4
+    -> 弹 GTK 打印对话框 -> 送打印机
+"""
+import math
+import os
+import sys
+import tempfile
+import subprocess
+import shutil
+from pathlib import Path
+
+# A4 in PostScript points (1/72 inch). Portrait 595 x 842, Landscape 842 x 595.
+A4_PORTRAIT = (595.0, 842.0)
+A4_LANDSCAPE = (842.0, 595.0)
+
+
+# ---------------------- helpers ----------------------
+
+def notify(summary, body="", icon="printer"):
+    try:
+        subprocess.run(
+            ["notify-send", "-i", icon, summary, body],
+            check=False, timeout=3,
+        )
+    except Exception:
+        pass
+
+
+def die(msg, code=1):
+    print(f"[batch-print-pdf] ERROR: {msg}", file=sys.stderr)
+    notify("批量打印失败", msg, icon="dialog-error")
+    sys.exit(code)
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def filter_pdfs(paths):
+    pdfs, skipped = [], []
+    for p in paths:
+        if not os.path.isfile(p):
+            skipped.append(p)
+            continue
+        if p.lower().endswith(".pdf"):
+            pdfs.append(os.path.abspath(p))
+        else:
+            skipped.append(p)
+    return pdfs, skipped
+
+
+# ---------------------- merge ----------------------
+
+def open_pdf(pdf_path):
+    """用 Poppler 打开 PDF. 打不开 (损坏/有打开密码) 时抛 GLib.Error."""
+    import gi
+    gi.require_version("Poppler", "0.18")
+    from gi.repository import Gio, Poppler
+    return Poppler.Document.new_from_file(Gio.File.new_for_path(pdf_path).get_uri(), None)
+
+
+def find_unreadable(pdfs):
+    """逐份试开, 返回打不开的 [(路径, 原因)]."""
+    from gi.repository import GLib
+    bad = []
+    for p in pdfs:
+        try:
+            if open_pdf(p).get_n_pages() < 1:
+                bad.append((p, "没有页面"))
+        except GLib.Error as e:
+            locked = "encrypt" in e.message.lower() or "password" in e.message.lower()
+            bad.append((p, "需要打开密码" if locked else "文件损坏或不是有效的 PDF"))
+    return bad
+
+
+def count_pages(pdf_path):
+    return open_pdf(pdf_path).get_n_pages()
+
+
+def merge_pdfs(pdf_paths, out_path):
+    """合并 PDF, 优先 pdfunite, 失败时用 gs"""
+    if have("pdfunite"):
+        try:
+            subprocess.run(["pdfunite", *pdf_paths, out_path], check=True)
+            return "pdfunite"
+        except subprocess.CalledProcessError as e:
+            print(f"[batch-print-pdf] pdfunite failed: {e}", file=sys.stderr)
+
+    if have("gs"):
+        try:
+            subprocess.run(
+                ["gs", "-dBATCH", "-dNOPAUSE", "-q",
+                 "-sDEVICE=pdfwrite",
+                 f"-sOutputFile={out_path}",
+                 *pdf_paths],
+                check=True,
+            )
+            return "gs"
+        except subprocess.CalledProcessError as e:
+            print(f"[batch-print-pdf] gs failed: {e}", file=sys.stderr)
+
+    die(
+        "合并 PDF 失败。请确认已安装其中之一:\n"
+        "  sudo apt install poppler-utils    # 提供 pdfunite (推荐)\n"
+        "  sudo apt install ghostscript       # 提供 gs"
+    )
+
+
+# ---------------------- insert blank pages ----------------------
+
+def insert_blank_pages(in_path, out_path, positions):
+    """
+    在 positions 中每个页号 N 之后插 1 张空白页 (1-based; 0 = 最前面, 总页数 = 末尾).
+    空白页尺寸跟随相邻页. 没有有效位置时返回 False, 不写文件.
+    """
+    import cairo
+
+    doc = open_pdf(in_path)
+    total = doc.get_n_pages()
+    wanted = {p for p in positions if 0 <= p <= total}
+    if not wanted:
+        return False
+
+    surface = cairo.PDFSurface(out_path, *doc.get_page(0).get_size())
+    cr = cairo.Context(surface)
+    if 0 in wanted:
+        cr.show_page()
+    for i in range(total):
+        page = doc.get_page(i)
+        surface.set_size(*page.get_size())
+        cr.save()
+        page.render_for_printing(cr)
+        cr.restore()
+        cr.show_page()
+        if i + 1 in wanted:
+            cr.show_page()
+    surface.finish()
+    return True
+
+
+def compute_duplex_positions(page_counts):
+    """
+    给一组输入文件的页数(按合并顺序), 返回需要在哪些"全局累计页号之后"
+    补 1 张空白页. 最后一个文件无论奇偶都不补 (打完即止, 没有"下一份").
+    page_counts: [3, 2, 4]  -> 累计末位 3, 5, 9 -> 第 1 个奇 -> [3]
+    page_counts: [4, 3, 2]  -> 累计 4, 7, 9 -> 第 2 个奇 -> [7]
+    page_counts: [3, 3]     -> 累计 3, 6 -> 第 1 个奇 -> [3]
+    """
+    positions = []
+    cumulative = 0
+    for i, n in enumerate(page_counts):
+        cumulative += n
+        # 最后一个文件不补
+        if i == len(page_counts) - 1:
+            break
+        if n % 2 == 1:
+            positions.append(cumulative)
+    return positions
+
+
+def parse_position_list(values):
+    """
+    解析 --insert-blank-after 的值 list. 支持:
+      ["5", "12"]      -> [5, 12]
+      ["5,12"]         -> [5, 12]
+      ["5,12", "20"]   -> [5, 12, 20]
+    """
+    result = []
+    for v in values:
+        for part in v.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                n = int(part)
+            except ValueError:
+                die(f"--insert-blank-after 需要整数页号, 收到: {part}")
+            if n < 0:
+                die(f"--insert-blank-after 页号必须 >= 0, 收到: {n}")
+            result.append(n)
+    return result
+
+
+# ---------------------- repaginate (fit) ----------------------
+
+def repaginate_to_a4(in_path, out_path, target_size, content_orientation=None,
+                     fit_mode="contain"):
+    """
+    把 in_path 的每一页等比缩放并居中到 target_size (W, H).
+    用 Poppler 画到 cairo PDF 上, 跟最后送打印机走的是同一条渲染路径: 页面自带的
+    /Rotate、CropBox、MediaBox 原点偏移、批注 (发票印章/电子签章) 都由 Poppler 处理.
+    content_orientation:
+        None / "auto" — 每页按自身视觉朝向对齐纸张, 方向不一致的页转 90° 后再缩入.
+        "portrait" / "landscape" — 强制整份按该朝向对齐纸张 (用户手动覆盖).
+    fit_mode: "contain" 完整显示留白; "cover" 铺满 (可能裁切).
+    """
+    import cairo
+
+    doc = open_pdf(in_path)
+    target_w, target_h = target_size
+    slot_landscape = target_w > target_h
+    surface = cairo.PDFSurface(out_path, target_w, target_h)
+    cr = cairo.Context(surface)
+
+    for i in range(doc.get_n_pages()):
+        page = doc.get_page(i)
+        src_w, src_h = page.get_size()  # 视觉尺寸, 已考虑 /Rotate 和 CropBox
+
+        if content_orientation in ("portrait", "landscape"):
+            content_landscape = content_orientation == "landscape"
+        else:
+            content_landscape = src_w > src_h
+        rotate = content_landscape != slot_landscape
+        box_w, box_h = (src_h, src_w) if rotate else (src_w, src_h)
+
+        pick = max if fit_mode == "cover" else min
+        scale = pick(target_w / box_w, target_h / box_h)
+
+        cr.save()
+        cr.translate(target_w / 2, target_h / 2)
+        cr.scale(scale, scale)
+        if rotate:
+            cr.rotate(math.pi / 2 if slot_landscape else -math.pi / 2)
+        cr.translate(-src_w / 2, -src_h / 2)
+        cr.rectangle(0, 0, src_w, src_h)
+        cr.clip()
+        page.render_for_printing(cr)
+        cr.restore()
+        cr.show_page()
+
+    surface.finish()
+
+
+def detect_pdf_orientation(pdf_path):
+    """探测 PDF 的主导内容朝向 (portrait | landscape): 按每页视觉尺寸多数投票."""
+    doc = open_pdf(pdf_path)
+    sizes = [doc.get_page(i).get_size() for i in range(doc.get_n_pages())]
+    landscape = sum(1 for w, h in sizes if w > h)
+    return "landscape" if landscape > len(sizes) - landscape else "portrait"
+
+
+def parse_content_orient_list(values, pdfs):
+    """
+    解析 --content-orient 的值 list.
+    values 形如 ["a.pdf:landscape", "b.pdf:portrait,c.pdf:auto"]
+    pdfs 是已过滤的绝对路径 list, 用来做 basename 匹配.
+    返回 dict {abs_path: "auto"|"portrait"|"landscape"}, 找不到的 basename 静默忽略并打 WARN.
+    """
+    by_basename = {}
+    for p in pdfs:  # 不同目录下可能有同名文件, 全部生效
+        by_basename.setdefault(os.path.basename(p), []).append(p)
+    result = {}
+    for v in values:
+        for entry in v.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            if ":" not in entry:
+                die(f"--content-orient 格式错误, 需要 FILE:auto|portrait|landscape, 收到: {entry}")
+            name, orient = entry.rsplit(":", 1)
+            name = name.strip()
+            orient = orient.strip().lower()
+            if orient not in ("auto", "portrait", "landscape"):
+                die(f"--content-orient 方向需要 auto|portrait|landscape, 收到: {orient}")
+            if name in by_basename:
+                result.update({p: orient for p in by_basename[name]})
+            else:
+                print(f"[batch-print-pdf] WARN: --content-orient 未匹配到文件 {name!r}, 已忽略",
+                      file=sys.stderr)
+    return result
+
+
+def repaginate_per_file_v3(pdfs, work_dir, paper_orientation, content_orientations,
+                           fit_mode="contain"):
+    """
+    v3 逐份重排版:
+    - paper_orientation: "portrait" | "landscape" — 全局纸张方向, 决定输出 A4 尺寸
+    - content_orientations: dict {abs_path: "auto"|"portrait"|"landscape"} —
+      逐份指定的"内容朝向"; 不在 dict 里或值为 "auto" 时按自动处理
+    - fit_mode: "contain" (默认) 完整显示留白 | "cover" 铺满 (可能裁切)
+    返回逐份重排后的文件路径 list (顺序与 pdfs 一致).
+
+    规则:
+    - target_size 永远是 paper_orientation 对应的 A4 尺寸 (统一)
+    - auto: 每页按自身视觉朝向对齐纸张, 方向不符的页整体转 90° 后缩入 (必然铺满一条边)
+    - portrait/landscape: 整份强制按该朝向对齐纸张 (手动覆盖自动判断)
+    """
+    target = A4_PORTRAIT if paper_orientation == "portrait" else A4_LANDSCAPE
+    out_paths = []
+    for i, pdf in enumerate(pdfs):
+        spec = content_orientations.get(pdf)
+        if spec not in ("portrait", "landscape"):
+            spec = None  # auto
+        detected = detect_pdf_orientation(pdf)
+        shown = spec or f"auto(探测:{'横' if detected == 'landscape' else '竖'})"
+        out = os.path.join(work_dir, f"v3_{i:03d}.pdf")
+        print(f"[batch-print-pdf] 第 {i+1} 份 {os.path.basename(pdf)}: "
+              f"内容朝向={shown}, 纸张={paper_orientation}")
+        repaginate_to_a4(pdf, out, target,
+                         content_orientation=spec, fit_mode=fit_mode)
+        out_paths.append(out)
+    return out_paths
+
+
+# ---------------------- print ----------------------
+
+def plan_backs(n_pages, sheets, first_on_top):
+    """
+    手动双面第二遍要打的页 (0-based), 顺序跟纸盒里从上到下的纸一致.
+    sheets: 第一遍实际打了哪几张纸 (0-based, 升序). 没有反面的纸用 None 占位, 照样走一遍纸.
+    """
+    backs = [2 * s + 1 if 2 * s + 1 < n_pages else None for s in sheets]
+    return backs if first_on_top else backs[::-1]
+
+
+def selected_indices(settings, count):
+    """打印对话框里选的"页面范围"落到 0..count-1 的哪些下标."""
+    from gi.repository import Gtk
+    if settings.get_print_pages() != Gtk.PrintPages.RANGES:
+        return list(range(count))
+    picked = set()
+    for r in settings.get_page_ranges():
+        end = r.end if r.end >= 0 else count - 1
+        picked.update(range(max(r.start, 0), min(end, count - 1) + 1))
+    return sorted(picked)
+
+
+def print_manual_duplex(pdf_path, job_title, enlarge=True):
+    """手动双面: 弹打印对话框打正面 -> 提示翻纸 -> 用同样的打印机和设置打反面."""
+    n = open_pdf(pdf_path).get_n_pages()
+    fronts = list(range(0, n, 2))
+    op = print_with_gtk_dialog(pdf_path, f"{job_title} (正面)", enlarge, pages=fronts)
+    if not op:
+        return False
+
+    from gi.repository import Gtk
+    settings = op.get_print_settings()
+    sheets = selected_indices(settings, len(fronts))
+    if all(2 * s + 1 >= n for s in sheets):
+        return True  # 都没有反面
+
+    flip = ask_flip(len(sheets) * max(settings.get_n_copies(), 1))
+    if flip is None:
+        print("[batch-print-pdf] 用户取消了反面", file=sys.stderr)
+        return False
+    # 范围和倒序已经体现在 backs 里, 不能让 GTK 再套用一遍
+    settings.set_print_pages(Gtk.PrintPages.ALL)
+    settings.set_page_set(Gtk.PageSet.ALL)
+    settings.set_reverse(False)
+    backs = plan_backs(n, sheets, flip["first_on_top"])
+    return bool(print_with_gtk_dialog(
+        pdf_path, f"{job_title} (反面)", enlarge, pages=backs,
+        upside_down=flip["rotate_back"], previous=op))
+
+
+def ask_flip(n_sheets):
+    """两遍之间的翻纸提示. 返回 {"first_on_top", "rotate_back"} (会记住), 取消返回 None."""
+    from gi.repository import Gtk
+    last = load_last_options()
+    dlg = Gtk.Dialog(title="手动双面: 把纸翻过来")
+    dlg.add_button("不打反面", Gtk.ResponseType.CANCEL)
+    ok = dlg.add_button("纸放好了, 打印反面", Gtk.ResponseType.OK)
+    ok.get_style_context().add_class("suggested-action")
+    dlg.set_border_width(12)
+    box = dlg.get_content_area()
+    box.set_spacing(8)
+
+    def label(markup):
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup(markup)
+        lbl.set_line_wrap(True)
+        lbl.set_max_width_chars(46)
+        box.pack_start(lbl, False, False, 0)
+
+    label(f"<b>正面已送到打印机, 共 {n_sheets} 张纸</b>")
+    label("1. 等正面全部打完\n2. 把整叠纸放回纸盒, 让空白面朝向打印面\n3. 告诉我现在哪张纸在最上面:")
+    rb_last = Gtk.RadioButton.new_with_label_from_widget(None, "最后一张在最上面")
+    rb_first = Gtk.RadioButton.new_with_label_from_widget(rb_last, "第一张在最上面")
+    (rb_first if last["first_on_top"] else rb_last).set_active(True)
+    cb_rotate = Gtk.CheckButton.new_with_label("反面旋转 180° (上次反面印倒了就勾上)")
+    cb_rotate.set_active(bool(last["rotate_back"]))
+    for w in (rb_last, rb_first, cb_rotate):
+        box.pack_start(w, False, False, 0)
+    label("<small>第一次用建议先拿一份 4 页的文件试一遍, 之后会记住这里的选择.</small>")
+    dlg.show_all()
+    response = dlg.run()
+    flip = {"first_on_top": rb_first.get_active(), "rotate_back": cb_rotate.get_active()}
+    dlg.destroy()
+    if response != Gtk.ResponseType.OK:
+        return None
+    save_last_options(flip)
+    return flip
+
+
+def print_with_gtk_dialog(pdf_path, job_title, enlarge=True, pages=None,
+                          upside_down=False, previous=None, duplex=False):
+    """
+    打印 pdf_path. 成功返回 PrintOperation (走 lp 兜底时返回 True), 取消返回 False.
+    pages: 按顺序打哪些页 (0-based, None = 空白页); 不传就是全部.
+    previous: 上一遍的 PrintOperation; 传了就沿用它的打印机和设置, 不再弹对话框.
+    duplex: 在打印对话框里预先选好双面.
+    """
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_foreign("cairo")
+        from gi.repository import Gtk
+    except (ImportError, ValueError) as e:
+        if pages is not None:
+            die(f"手动双面需要图形界面组件: {e}")
+        print(f"[batch-print-pdf] GI unavailable ({e}), falling back", file=sys.stderr)
+        return fallback_print(pdf_path, job_title)
+
+    try:
+        doc = open_pdf(pdf_path)
+    except Exception as e:
+        die(f"无法读取合并后的 PDF: {e}")
+
+    op = Gtk.PrintOperation()
+    op.set_job_name(job_title)
+    if pages is None:
+        pages = list(range(doc.get_n_pages()))
+    op.set_n_pages(len(pages))
+    op.set_unit(Gtk.Unit.POINTS)
+    op.set_use_full_page(True)
+    op.set_embed_page_setup(True)
+    op.set_show_progress(True)
+
+    def orientation_of(page_nr):
+        # 空白页跟随文档第一页的方向
+        w, h = doc.get_page(pages[page_nr] or 0).get_size()
+        return Gtk.PageOrientation.LANDSCAPE if w > h else Gtk.PageOrientation.PORTRAIT
+
+    # 不告诉 GTK 纸张方向的话, 它一律按竖纸出, 横页右侧约 30% 会被切掉
+    setup = Gtk.PageSetup()
+    setup.set_paper_size(Gtk.PaperSize.new("iso_a4"))
+    setup.set_orientation(orientation_of(0))
+    op.set_default_page_setup(previous.get_default_page_setup() if previous else setup)
+
+    if previous:
+        op.set_print_settings(previous.get_print_settings())
+    elif duplex:
+        # 横纸沿短边翻, 竖纸沿长边翻, 翻过来才不会上下颠倒
+        landscape = setup.get_orientation() == Gtk.PageOrientation.LANDSCAPE
+        settings = Gtk.PrintSettings()
+        settings.set_duplex(Gtk.PrintDuplex.VERTICAL if landscape else Gtk.PrintDuplex.HORIZONTAL)
+        op.set_print_settings(settings)
+
+    def on_request_page_setup(operation, context, page_nr, page_setup):
+        page_setup.set_orientation(orientation_of(page_nr))
+
+    def on_draw(operation, context, page_nr):
+        if pages[page_nr] is None:
+            return
+        cr = context.get_cairo_context()
+        page = doc.get_page(pages[page_nr])
+        w, h = page.get_size()
+        paper_w, paper_h = context.get_width(), context.get_height()
+        if upside_down:
+            cr.translate(paper_w, paper_h)
+            cr.rotate(math.pi)
+        # 对话框里可能换了纸张 (如 A5), 按实际纸张缩放居中; 原尺寸模式只缩不放
+        scale = min(paper_w / w, paper_h / h)
+        if not enlarge:
+            scale = min(scale, 1.0)
+        cr.translate((paper_w - w * scale) / 2, (paper_h - h * scale) / 2)
+        cr.scale(scale, scale)
+        page.render_for_printing(cr)
+
+    op.connect("request_page_setup", on_request_page_setup)
+    op.connect("draw_page", on_draw)
+
+    result = op.run(
+        Gtk.PrintOperationAction.PRINT if previous else Gtk.PrintOperationAction.PRINT_DIALOG, None)
+
+    if result == Gtk.PrintOperationResult.ERROR:
+        err = op.get_error()
+        die(f"打印失败: {err.message if err else '未知错误'}")
+    elif result == Gtk.PrintOperationResult.CANCEL:
+        print("[batch-print-pdf] 用户取消", file=sys.stderr)
+        return False
+    return op
+
+
+def fallback_print(pdf_path, job_title):
+    if not have("lp"):
+        die("系统未安装 CUPS (lp 命令), 无法打印.")
+    try:
+        subprocess.run(["lp", "-t", job_title, pdf_path], check=True)
+        notify("已送打印队列", f"{job_title} 已送默认打印机")
+        return True
+    except subprocess.CalledProcessError as e:
+        die(f"lp 打印失败: {e}")
+
+
+# ---------------------- GUI options dialog ----------------------
+
+CONFIG_DIR = os.path.expanduser("~/.config/batch-print-pdf")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "last.json")
+
+
+def load_last_options():
+    """读上次保存的对话框选项. 任何错误都返回默认值, 不打扰用户."""
+    defaults = {
+        "fit": "a4-landscape",
+        "fit_mode": "contain",
+        "duplex": False,
+        "manual_duplex": False,
+        "first_on_top": False,
+        "rotate_back": False,
+    }
+    try:
+        import json
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in defaults.items():
+            if k in data:
+                defaults[k] = data[k]
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    return defaults
+
+
+def save_last_options(opts):
+    """把 opts 里需要记住的选项写进 last.json, 其余保持原样. 失败静默忽略."""
+    try:
+        import json
+        data = load_last_options()
+        data.update({k: opts[k] for k in data if k in opts})
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def choose_files():
+    """弹文件选择框, 返回选中的 PDF 路径 (取消返回空 list)."""
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    dlg = Gtk.FileChooserDialog(title="选择要打印的 PDF", action=Gtk.FileChooserAction.OPEN)
+    dlg.add_button("取消", Gtk.ResponseType.CANCEL)
+    dlg.add_button("打开", Gtk.ResponseType.OK)
+    dlg.set_default_response(Gtk.ResponseType.OK)
+    dlg.set_select_multiple(True)
+    pdf_filter = Gtk.FileFilter()
+    pdf_filter.set_name("PDF 文件")
+    pdf_filter.add_mime_type("application/pdf")
+    dlg.add_filter(pdf_filter)
+    paths = dlg.get_filenames() if dlg.run() == Gtk.ResponseType.OK else []
+    dlg.destroy()
+    return paths
+
+
+def confirm_skip(detail, remaining):
+    """告诉用户哪些文件打不开. 返回 True 表示跳过它们, 继续打印其余的."""
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, text="有文件无法打印")
+    dlg.format_secondary_text(detail)
+    if remaining:
+        dlg.add_button("取消", Gtk.ResponseType.CANCEL)
+        dlg.add_button(f"跳过, 打印其余 {remaining} 份", Gtk.ResponseType.OK)
+    else:
+        dlg.add_button("关闭", Gtk.ResponseType.CANCEL)
+    ok = dlg.run() == Gtk.ResponseType.OK
+    dlg.destroy()
+    return ok
+
+
+def show_options_dialog(pdfs, current_opts):
+    """
+    弹一个 GTK 选项对话框. 返回更新后的 opts dict, 用户取消返回 None.
+    若 GTK 不可用, 返回 current_opts (相当于跳过对话框).
+    """
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, GLib
+    except (ImportError, ValueError) as e:
+        print(f"[batch-print-pdf] GTK 不可用 ({e}), 跳过选项对话框", file=sys.stderr)
+        return current_opts
+
+    GLib_escape = GLib.markup_escape_text
+
+    # 上次保存的默认值
+    last = load_last_options()
+
+    # 预扫描页数, 给用户参考
+    total_pages = 0
+    page_counts = []
+    for p in pdfs:
+        n = count_pages(p)
+        page_counts.append(n)
+        total_pages += n
+
+    dlg = Gtk.Dialog(
+        title="批量打印 PDF — 选项",
+        flags=Gtk.DialogFlags.MODAL,
+    )
+    dlg.add_button("取消", Gtk.ResponseType.CANCEL)
+    btn_ok = dlg.add_button("继续 → 打印", Gtk.ResponseType.OK)
+    btn_ok.get_style_context().add_class("suggested-action")
+    dlg.set_default_response(Gtk.ResponseType.OK)
+    dlg.set_default_size(480, -1)
+    dlg.set_border_width(12)
+
+    box = dlg.get_content_area()
+    box.set_spacing(10)
+
+    # 概览
+    summary = Gtk.Label()
+    summary.set_xalign(0)
+    if total_pages > 0:
+        summary.set_markup(
+            f"<b>{len(pdfs)}</b> 个 PDF, 共 <b>{total_pages}</b> 页"
+        )
+    else:
+        summary.set_markup(f"<b>{len(pdfs)}</b> 个 PDF")
+    box.pack_start(summary, False, False, 0)
+
+    box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+
+    # ---- 排版 (= 全局纸张方向) ----
+    fit_label = Gtk.Label()
+    fit_label.set_xalign(0)
+    fit_label.set_markup("<b>打印机纸张方向</b> <small>(所有页统一为同一种 A4 尺寸, 避免裁切)</small>")
+    box.pack_start(fit_label, False, False, 0)
+
+    fit_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    fit_box.set_margin_start(12)
+    rb_landscape = Gtk.RadioButton.new_with_label_from_widget(None, "A4 横纸")
+    rb_portrait = Gtk.RadioButton.new_with_label_from_widget(rb_landscape, "A4 竖纸")
+    rb_none = Gtk.RadioButton.new_with_label_from_widget(rb_landscape, "不重排版, 保持原尺寸 (各份尺寸不一时打印机可能裁切)")
+    fit_radios = {"a4-landscape": rb_landscape, "a4-portrait": rb_portrait, "none": rb_none}
+    fit_radios.get(last["fit"], rb_landscape).set_active(True)
+    for rb in (rb_landscape, rb_portrait, rb_none):
+        fit_box.pack_start(rb, False, False, 0)
+    box.pack_start(fit_box, False, False, 0)
+
+    # ---- 缩放策略 (fit-mode) ----
+    fit_mode_label = Gtk.Label()
+    fit_mode_label.set_xalign(0)
+    fit_mode_label.set_markup("<b>缩放策略</b> <small>(内容如何放进 A4 纸)</small>")
+    box.pack_start(fit_mode_label, False, False, 0)
+
+    fit_mode_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    fit_mode_box.set_margin_start(12)
+    rb_cover = Gtk.RadioButton.new_with_label_from_widget(None, "铺满纸张 (cover)")
+    rb_contain = Gtk.RadioButton.new_with_label_from_widget(rb_cover, "完整显示 (contain)")
+    fit_mode_radios = {"cover": rb_cover, "contain": rb_contain}
+    fit_mode_radios.get(last["fit_mode"], rb_contain).set_active(True)
+    for rb in (rb_cover, rb_contain):
+        fit_mode_box.pack_start(rb, False, False, 0)
+    box.pack_start(fit_mode_box, False, False, 0)
+
+    box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+
+    # ---- 文件列表 (顺序 + 内容朝向) ----
+    files_label = Gtk.Label()
+    files_label.set_xalign(0)
+    files_label.set_markup(
+        "<b>文件 (按打印顺序)</b> "
+        "<small>↑↓ 调整顺序; 内容朝向默认「自动」, 跟纸张方向不一致时自动旋转 90° 铺满</small>"
+    )
+    box.pack_start(files_label, False, False, 0)
+
+    # 把文件 + 探测方向准备好; 用一个可变 list of dict, GUI 操作时直接改
+    file_state = []  # [{path, name, pages, src_orient, content_orient_widget, row_widget, ...}]
+    for p, n in zip(pdfs, page_counts):
+        src = detect_pdf_orientation(p)
+        file_state.append({
+            "path": p,
+            "name": os.path.basename(p),
+            "pages": n,
+            "src": src,
+        })
+
+    # 滚动列表 (最多大约 200px 高度, 多了滚)
+    files_scroll = Gtk.ScrolledWindow()
+    files_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    files_scroll.set_min_content_height(min(220, max(60, len(pdfs) * 36)))
+    files_scroll.set_shadow_type(Gtk.ShadowType.IN)
+
+    files_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    files_scroll.add(files_list_box)
+    box.pack_start(files_scroll, False, False, 0)
+
+    def _build_file_row(idx, item):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row.set_margin_start(6)
+        row.set_margin_end(6)
+        row.set_margin_top(2)
+        row.set_margin_bottom(2)
+
+        btn_up = Gtk.Button.new_from_icon_name("go-up-symbolic", Gtk.IconSize.BUTTON)
+        btn_dn = Gtk.Button.new_from_icon_name("go-down-symbolic", Gtk.IconSize.BUTTON)
+        btn_up.set_tooltip_text("上移")
+        btn_dn.set_tooltip_text("下移")
+        btn_up.set_sensitive(idx > 0)
+        btn_dn.set_sensitive(idx < len(file_state) - 1)
+        row.pack_start(btn_up, False, False, 0)
+        row.pack_start(btn_dn, False, False, 0)
+
+        name_lbl = Gtk.Label()
+        name_lbl.set_xalign(0)
+        name_lbl.set_hexpand(True)
+        name_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END = 3
+        pages_str = f"{item['pages']}p" if item['pages'] else "?p"
+        src_str = "竖" if item["src"] == "portrait" else "横"
+        name_lbl.set_markup(
+            f"{GLib_escape(item['name'])} "
+            f"<small>({pages_str}, 原:{src_str})</small>"
+        )
+        row.pack_start(name_lbl, True, True, 0)
+
+        # 内容朝向下拉: 自动(默认, 按每页视觉朝向对齐纸张) / 竖 / 横(手动覆盖)
+        combo = Gtk.ComboBoxText()
+        combo.append("auto", f"自动 (探测:{src_str})")
+        combo.append("portrait", "竖")
+        combo.append("landscape", "横")
+        combo.set_active_id(item.get("content") or "auto")
+        # combo 变化时刷新双面警告 (晚绑定: 此函数稍后定义)
+        combo.connect("changed", lambda _c: _refresh_duplex_warn())
+        item["combo"] = combo
+        row.pack_start(combo, False, False, 0)
+
+        item["row"] = row
+        item["btn_up"] = btn_up
+        item["btn_dn"] = btn_dn
+
+        btn_up.connect("clicked", lambda _b, i=idx: _move(i, -1))
+        btn_dn.connect("clicked", lambda _b, i=idx: _move(i, +1))
+        return row
+
+    def _rebuild_list():
+        for child in files_list_box.get_children():
+            files_list_box.remove(child)
+        for i, item in enumerate(file_state):
+            # 保留 combo 当前选择
+            if "combo" in item:
+                item["content"] = item["combo"].get_active_id()
+            row = _build_file_row(i, item)
+            files_list_box.pack_start(row, False, False, 0)
+        files_list_box.show_all()
+        # 重建后刷新双面警告 (函数稍后定义, 首次调用时未定义则跳过)
+        try:
+            _refresh_duplex_warn()
+        except NameError:
+            pass
+
+    def _move(idx, delta):
+        new = idx + delta
+        if 0 <= new < len(file_state):
+            file_state[idx], file_state[new] = file_state[new], file_state[idx]
+            _rebuild_list()
+
+    _rebuild_list()
+
+    box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+
+    # ---- 单双面 ----
+    sides_label = Gtk.Label(xalign=0)
+    sides_label.set_markup(
+        "<b>单双面</b> <small>(双面时奇数页的文件后面补 1 张空白页, 每份都从纸的正面开始)</small>"
+    )
+    box.pack_start(sides_label, False, False, 0)
+    sides_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    sides_box.set_margin_start(12)
+    rb_single = Gtk.RadioButton.new_with_label_from_widget(None, "单面")
+    rb_duplex = Gtk.RadioButton.new_with_label_from_widget(rb_single, "双面 (打印机自动翻面)")
+    rb_manual = Gtk.RadioButton.new_with_label_from_widget(rb_single, "手动双面 (先打正面, 提示翻纸后再打反面)")
+    if last["manual_duplex"]:
+        rb_manual.set_active(True)
+    elif last["duplex"]:
+        rb_duplex.set_active(True)
+    for rb in (rb_single, rb_duplex, rb_manual):
+        sides_box.pack_start(rb, False, False, 0)
+    box.pack_start(sides_box, False, False, 0)
+
+    # 双面 + 横竖混排警告: 当前任一份的"内容朝向 != 纸张方向"且勾了双面时显示
+    duplex_warn = Gtk.Label()
+    duplex_warn.set_xalign(0)
+    duplex_warn.set_margin_start(24)
+    duplex_warn.set_line_wrap(True)
+    duplex_warn.set_max_width_chars(54)
+    box.pack_start(duplex_warn, False, False, 0)
+
+    def _refresh_duplex_warn(*_args):
+        if rb_single.get_active():
+            duplex_warn.set_text("")
+            return
+        # 当前纸张方向
+        if rb_landscape.get_active():
+            paper = "landscape"
+        elif rb_portrait.get_active():
+            paper = "portrait"
+        else:
+            duplex_warn.set_text("")
+            return  # fit=none 时不警告 (用户自己负责)
+        # 检测被旋转的份 ("自动"按其探测到的源方向判定)
+        rotated = []
+        for it in file_state:
+            content = it["combo"].get_active_id() if "combo" in it else "auto"
+            if content not in ("portrait", "landscape"):
+                content = it["src"]
+            if content != paper:
+                rotated.append(it["name"])
+        if rotated:
+            names = "、".join(rotated[:3]) + ("…" if len(rotated) > 3 else "")
+            duplex_warn.set_markup(
+                f"<small><span foreground=\"#c33\">"
+                f"⚠ 检测到 {len(rotated)} 份内容被旋转 90° 印在 A4 {('竖' if paper=='portrait' else '横')}纸上"
+                f" ({GLib_escape(names)}); "
+                f"双面打印翻面后这些份会上下颠倒, 建议拆任务打印或调整内容朝向"
+                f"</span></small>"
+            )
+        else:
+            duplex_warn.set_text("")
+
+    for rb in (rb_single, rb_duplex, rb_manual):
+        rb.connect("toggled", _refresh_duplex_warn)
+    rb_landscape.connect("toggled", _refresh_duplex_warn)
+    rb_portrait.connect("toggled", _refresh_duplex_warn)
+    rb_none.connect("toggled", _refresh_duplex_warn)
+    # 把 combo 的 changed 钩子在 _build_file_row 里挂上 (重建会重新挂)
+    # 这里第一次手动触发一次, 让重建后的列表立即反映
+    _refresh_duplex_warn()
+
+    # ---- 手动插页 ----
+    insert_label = Gtk.Label()
+    insert_label.set_xalign(0)
+    insert_label.set_markup("<b>手动插空白页</b> <small>(可选)</small>")
+    box.pack_start(insert_label, False, False, 0)
+
+    entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    entry_row.set_margin_start(12)
+    entry = Gtk.Entry()
+    entry.set_placeholder_text("例: 5,12,20")
+    entry.set_hexpand(True)
+    entry_row.pack_start(entry, True, True, 0)
+    box.pack_start(entry_row, False, False, 0)
+
+    insert_hint = Gtk.Label()
+    insert_hint.set_xalign(0)
+    insert_hint.set_margin_start(24)
+    if total_pages > 0:
+        hint_text = (
+            f"<small>合并(并双面补页)后的全局页号. "
+            f"共 ~{total_pages} 页. 0=最前面, 末尾追加可填总页数</small>"
+        )
+    else:
+        hint_text = "<small>合并(并双面补页)后的全局页号. 0=最前面</small>"
+    insert_hint.set_markup(hint_text)
+    box.pack_start(insert_hint, False, False, 0)
+
+    dlg.show_all()
+    response = dlg.run()
+
+    if response != Gtk.ResponseType.OK:
+        dlg.destroy()
+        return None
+
+    # 收集结果
+    new_opts = dict(current_opts)  # 保留 no_merge 等不在对话框里的字段
+    for k, rb in fit_radios.items():
+        if rb.get_active():
+            new_opts["fit"] = k
+            break
+    for k, rb in fit_mode_radios.items():
+        if rb.get_active():
+            new_opts["fit_mode"] = k
+            break
+    # 文件列表: 顺序 + 逐份内容朝向
+    new_opts["pdf_order"] = [it["path"] for it in file_state]
+    new_opts["content_orient_dict"] = {
+        it["path"]: it["combo"].get_active_id()
+        for it in file_state
+        if "combo" in it
+    }
+    new_opts["duplex"] = not rb_single.get_active()
+    new_opts["manual_duplex"] = rb_manual.get_active()
+    insert_text = entry.get_text().strip()
+    if insert_text:
+        new_opts["insert_blank_after_raw"] = [insert_text]
+    else:
+        new_opts["insert_blank_after_raw"] = []
+
+    dlg.destroy()
+    save_last_options(new_opts)
+    return new_opts
+
+
+# ---------------------- args ----------------------
+
+def parse_args(argv):
+    """Tiny manual argparser to keep zero deps. Returns (opts, positional)."""
+    opts = {
+        "fit": "a4-landscape",
+        "fit_mode": "contain",
+        "content_orient_raw": [],   # list of strings, parsed later (needs pdf list)
+        "pdf_order": [],            # GUI 调整后的最终顺序; CLI 路径保持空
+        "no_merge": False,
+        "duplex": False,            # 双面 (自动或手动): 奇数页的份后面补空白页
+        "manual_duplex": False,     # 手动双面: 分两遍打, 中间提示翻纸
+        "insert_blank_after_raw": [],  # list of strings, parsed later
+        "no_options_dialog": False,
+        "_user_passed_options": False,  # 内部标记: 命令行有显式 --xxx 时跳过 GUI 对话框
+    }
+    positional = []
+    it = iter(argv)
+    for arg in it:
+        if arg == "--fit":
+            opts["fit"] = next(it, "a4-landscape")
+            opts["_user_passed_options"] = True
+        elif arg.startswith("--fit="):
+            opts["fit"] = arg.split("=", 1)[1]
+            opts["_user_passed_options"] = True
+        elif arg == "--fit-mode":
+            opts["fit_mode"] = next(it, "contain")
+            opts["_user_passed_options"] = True
+        elif arg.startswith("--fit-mode="):
+            opts["fit_mode"] = arg.split("=", 1)[1]
+            opts["_user_passed_options"] = True
+        elif arg == "--content-orient":
+            opts["content_orient_raw"].append(next(it, ""))
+            opts["_user_passed_options"] = True
+        elif arg.startswith("--content-orient="):
+            opts["content_orient_raw"].append(arg.split("=", 1)[1])
+            opts["_user_passed_options"] = True
+        elif arg == "--no-merge":
+            opts["no_merge"] = True
+            opts["_user_passed_options"] = True
+        elif arg == "--duplex":
+            opts["duplex"] = True
+            opts["_user_passed_options"] = True
+        elif arg == "--manual-duplex":
+            opts["duplex"] = opts["manual_duplex"] = True
+            opts["_user_passed_options"] = True
+        elif arg == "--no-duplex":
+            opts["duplex"] = False
+            opts["_user_passed_options"] = True
+        elif arg == "--insert-blank-after":
+            opts["insert_blank_after_raw"].append(next(it, ""))
+            opts["_user_passed_options"] = True
+        elif arg.startswith("--insert-blank-after="):
+            opts["insert_blank_after_raw"].append(arg.split("=", 1)[1])
+            opts["_user_passed_options"] = True
+        elif arg == "--no-options-dialog":
+            opts["no_options_dialog"] = True
+        elif arg in ("-h", "--help"):
+            print(__doc__)
+            sys.exit(0)
+        elif arg.startswith("--"):
+            die(f"未知选项: {arg}")
+        else:
+            positional.append(arg)
+
+    if opts["fit"] not in ("a4-landscape", "a4-portrait", "none"):
+        die(f"--fit 仅支持: a4-landscape | a4-portrait | none, 收到: {opts['fit']}")
+    if opts["fit_mode"] not in ("contain", "cover"):
+        die(f"--fit-mode 仅支持: contain | cover, 收到: {opts['fit_mode']}")
+    return opts, positional
+
+
+# ---------------------- main ----------------------
+
+def main():
+    opts, paths = parse_args(sys.argv[1:])
+    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    use_gui = has_display and not opts["_user_passed_options"] and not opts["no_options_dialog"]
+
+    if not paths and use_gui:
+        # 从启动器点图标进来的, 没带文件
+        paths = choose_files()
+        if not paths:
+            sys.exit(0)
+    if not paths:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+
+    pdfs, skipped = filter_pdfs(paths)
+    if not pdfs:
+        die("没有有效的 PDF 文件")
+
+    if skipped:
+        print("[batch-print-pdf] 跳过非 PDF 或不存在的文件:", file=sys.stderr)
+        for s in skipped:
+            print(f"    {s}", file=sys.stderr)
+
+    unreadable = find_unreadable(pdfs)
+    if unreadable:
+        bad = {p for p, _ in unreadable}
+        detail = "\n".join(f"{os.path.basename(p)}: {why}" for p, why in unreadable)
+        pdfs = [p for p in pdfs if p not in bad]
+        if not use_gui:
+            die(f"以下文件无法打印, 已停止:\n{detail}")
+        if not confirm_skip(detail, len(pdfs)):
+            sys.exit(1)
+
+    # Step 0: 弹 GUI 选项对话框 (没传任何 --xxx 选项 + 有图形会话时)
+    if use_gui:
+        new_opts = show_options_dialog(pdfs, opts)
+        if new_opts is None:
+            print("[batch-print-pdf] 用户取消", file=sys.stderr)
+            sys.exit(0)
+        opts = new_opts
+
+    # GUI 可能调整了 PDF 顺序; 否则保持文件管理器/命令行顺序
+    if opts.get("pdf_order"):
+        pdfs = opts["pdf_order"]
+
+    # 解析逐份内容朝向 (CLI 传的) — GUI 路径会直接用 dict 覆盖
+    content_orient = opts.get("content_orient_dict") or {}
+    if opts["content_orient_raw"]:
+        content_orient = parse_content_orient_list(opts["content_orient_raw"], pdfs)
+
+    # 统一 A4 模式: --fit none 时跳过逐份重排, 直接合并 (尺寸不一由用户负责)
+    use_unified_a4 = opts["fit"] != "none"
+    paper_orientation = "portrait" if opts["fit"] == "a4-portrait" else "landscape"
+
+    print(f"[batch-print-pdf] 待处理 {len(pdfs)} 个 PDF, fit={opts['fit']}, "
+          f"fit_mode={opts['fit_mode']}, "
+          f"content_orient={content_orient or '-'}, "
+          f"duplex={opts['duplex']}, manual_duplex={opts['manual_duplex']}, "
+          f"insert_blank_after={opts['insert_blank_after_raw'] or '-'}")
+    job_title = f"批量打印-{len(pdfs)}个PDF"
+
+    with tempfile.TemporaryDirectory(prefix="batchprint-") as td:
+        # Step 1: 逐份重排到统一 A4 (除非 --fit none) → 合并
+        if use_unified_a4:
+            paged_files = repaginate_per_file_v3(
+                pdfs, td,
+                paper_orientation=paper_orientation,
+                content_orientations=content_orient,
+                fit_mode=opts["fit_mode"],
+            )
+            if len(paged_files) == 1:
+                current = paged_files[0]
+            else:
+                merged = os.path.join(td, "merged.pdf")
+                tool = merge_pdfs(paged_files, merged)
+                print(f"[batch-print-pdf] 逐份重排 + 合并完成 ({tool}): {merged}")
+                current = merged
+        elif len(pdfs) == 1:
+            current = pdfs[0]
+        else:
+            merged = os.path.join(td, "merged.pdf")
+            tool = merge_pdfs(pdfs, merged)
+            print(f"[batch-print-pdf] 合并完成 ({tool}): {merged}")
+            current = merged
+
+        # Step 2: 插空白页. 先 duplex 补页, 再按补页后的页号手动插 (跟界面和文档的说明一致)
+        passes = []
+        if opts["duplex"] and len(pdfs) > 1:
+            passes.append(("duplex", compute_duplex_positions([count_pages(p) for p in pdfs])))
+        if opts["insert_blank_after_raw"]:
+            passes.append(("manual", parse_position_list(opts["insert_blank_after_raw"])))
+        for name, positions in passes:
+            if not positions:
+                continue
+            padded = os.path.join(td, f"{name}.pdf")
+            if insert_blank_pages(current, padded, positions):
+                print(f"[batch-print-pdf] 插入空白页 ({name}): {positions}")
+                current = padded
+            else:
+                print(f"[batch-print-pdf] WARN: 未插入空白页 ({name}): {positions}", file=sys.stderr)
+
+        # Step 3: 打印
+        if opts["manual_duplex"]:
+            print_manual_duplex(current, job_title, enlarge=use_unified_a4)
+        else:
+            print_with_gtk_dialog(current, job_title, enlarge=use_unified_a4,
+                                  duplex=opts["duplex"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # 从右键菜单启动时没有终端, 不通知的话用户只会看到"没反应"
+        import traceback
+        traceback.print_exc()
+        die(f"{type(e).__name__}: {e}")
