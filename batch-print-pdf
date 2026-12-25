@@ -173,11 +173,9 @@ def image_to_pdf(in_path, out_path):
     cr.translate(page_w / 2, page_h / 2)
     cr.rotate({"3": math.pi, "6": math.pi / 2, "8": -math.pi / 2}.get(turn, 0))
     cr.translate(-w / 2, -h / 2)
-    img = Gdk.cairo_surface_create_from_pixbuf(pix, 1, None)
+    Gdk.cairo_set_source_pixbuf(cr, pix, 0, 0)
     if keep_jpeg:
-        img.set_mime_data("image/jpeg", data)
-    cr.set_source_surface(img, 0, 0)
-    cr.get_source().set_extend(cairo.EXTEND_PAD)
+        cr.get_source().get_surface().set_mime_data("image/jpeg", data)
     cr.rectangle(0, 0, w, h)
     cr.fill()
     cr.show_page()

@@ -112,6 +112,27 @@ class Layout(unittest.TestCase):
         self.assertEqual(pixel(out, 1, .5, .5), (255, 255, 255))
 
 
+class Images(unittest.TestCase):
+    def test_jpeg_and_png(self):
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        pix = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 3000, 1000)
+        pix.fill(0x00FF00FF)
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind in ("jpeg", "png"):
+                src, out = os.path.join(tmp, "a." + kind), os.path.join(tmp, kind + ".pdf")
+                pix.savev(src, kind, [], [])
+                bpp.image_to_pdf(src, out)
+                w, h = bpp.open_pdf(out).get_page(0).get_size()
+                self.assertAlmostEqual(w, 842, delta=1)
+                self.assertAlmostEqual(w / h, 3, delta=.02)
+                r, g, b = pixel(out, 0, .5, .5)
+                self.assertTrue(g > 240 and r < 15 and b < 15, (kind, r, g, b))
+                with open(out, "rb") as f:
+                    self.assertEqual(b"/DCTDecode" in f.read(), kind == "jpeg")
+
+
 class Ofd(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

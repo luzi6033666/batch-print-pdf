@@ -2,7 +2,7 @@
 version: "1"
 
 package:
-  id: io.github.luzi6033666.batch-print-pdf
+  id: batch-print-pdf
   name: 批量打印 PDF
   version: 1.4.0.0
   kind: app
@@ -23,7 +23,15 @@ buildext:
       - gir1.2-poppler-0.18
       - gir1.2-gdkpixbuf-2.0
       - poppler-utils
+      - poppler-data
 
 build: |
-  install -Dm755 /project/batch-print-pdf ${PREFIX}/bin/batch-print-pdf
+  id=batch-print-pdf
+  install -Dm755 /project/packaging/linglong/batch-print-pdf.sh ${PREFIX}/bin/batch-print-pdf
+  install -Dm755 /project/batch-print-pdf ${PREFIX}/share/batch-print-pdf/batch-print-pdf
   install -Dm644 /project/ofd2pdf.py ${PREFIX}/share/batch-print-pdf/ofd2pdf.py
+  install -Dm644 /project/packaging/linglong/$id.desktop ${PREFIX}/share/applications/$id.desktop
+  for icon in /project/packaging/deb/usr/share/icons/hicolor/*/apps/batch-print-pdf.png; do
+    size=$(basename "$(dirname "$(dirname "$icon")")")
+    install -Dm644 "$icon" ${PREFIX}/share/icons/hicolor/$size/apps/$id.png
+  done

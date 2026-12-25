@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=批量打印 PDF
+Name[en]=Batch Print PDF
+Comment=把选中的 PDF、OFD 和图片一次打印完，打印前可以预览
+Comment[en]=Print the selected PDF, OFD and image files in one go, with a preview
+Exec=batch-print-pdf %F
+Icon=batch-print-pdf
+Terminal=false
+Categories=Utility;Office;
+MimeType=application/pdf;application/ofd;application/vnd.ofd;application/x-ofd;image/jpeg;image/png;image/bmp;image/gif;image/tiff;
+NoDisplay=false
+StartupNotify=false

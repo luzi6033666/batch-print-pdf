@@ -52,6 +52,14 @@ deepin / UOS 上的小工具：在文件管理器里多选 PDF、OFD 和图片�
 ./packaging/build.sh
 ```
 
+玲珑包要在装了 `linglong-builder` 的 deepin 25 上，用普通用户打：
+
+```bash
+./packaging/build-linglong.sh 输出目录
+```
+
+测试：`python3 -m unittest discover tests`
+
 ## 许可
 
 [MIT](LICENSE)
