@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/ofd">
+    <comment>OFD document</comment>
+    <comment xml:lang="zh_CN">OFD 文档</comment>
+    <sub-class-of type="application/zip"/>
+    <alias type="application/vnd.ofd"/>
+    <alias type="application/x-ofd"/>
+    <glob pattern="*.ofd"/>
+  </mime-type>
+</mime-info>
