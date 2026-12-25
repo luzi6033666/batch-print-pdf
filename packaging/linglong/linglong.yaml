@@ -31,6 +31,7 @@ build: |
   install -Dm755 /project/batch-print-pdf ${PREFIX}/share/batch-print-pdf/batch-print-pdf
   install -Dm644 /project/ofd2pdf.py ${PREFIX}/share/batch-print-pdf/ofd2pdf.py
   install -Dm644 /project/packaging/linglong/$id.desktop ${PREFIX}/share/applications/$id.desktop
+  install -Dm644 /project/packaging/linglong/gtk30-zh_CN.mo ${PREFIX}/share/batch-print-pdf/translations/zh_CN/LC_MESSAGES/gtk30.mo
   for icon in /project/packaging/deb/usr/share/icons/hicolor/*/apps/batch-print-pdf.png; do
     size=$(basename "$(dirname "$(dirname "$icon")")")
     install -Dm644 "$icon" ${PREFIX}/share/icons/hicolor/$size/apps/$id.png

@@ -51,6 +51,7 @@ GUI 行为:
     OFD/图片转成 PDF -> [选项对话框 + 预览] -> 逐份重排到 A4 -> 合并 -> 插空白页
     -> [两页拼一张] -> [黑白/转图片] -> 弹 GTK 打印对话框 -> 送打印机
 """
+import locale
 import math
 import os
 import re
@@ -94,6 +95,13 @@ def die(msg, code=1):
 
 def have(cmd):
     return shutil.which(cmd) is not None
+
+
+def use_bundled_translations():
+    """玲珑的基础环境没有 GTK 的中文翻译, 玲珑包里自带一份. 要在载入 Gtk 之后调用."""
+    path = os.path.join(HERE, "translations")
+    if os.path.isdir(path):
+        locale.bindtextdomain("gtk30", path)
 
 
 def filter_inputs(paths):
@@ -700,6 +708,7 @@ def print_with_gtk_dialog(pdf_path, job_title, enlarge=True, pages=None,
         gi.require_version("Gtk", "3.0")
         gi.require_foreign("cairo")
         from gi.repository import Gtk
+        use_bundled_translations()
     except (ImportError, ValueError) as e:
         if pages is not None:
             die(f"手动双面需要图形界面组件: {e}")
@@ -844,6 +853,7 @@ def choose_files():
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk
+    use_bundled_translations()
     dlg = Gtk.FileChooserDialog(title="选择要打印的文件", action=Gtk.FileChooserAction.OPEN)
     dlg.add_button("取消", Gtk.ResponseType.CANCEL)
     dlg.add_button("打开", Gtk.ResponseType.OK)
@@ -865,6 +875,7 @@ def confirm_skip(detail, remaining):
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk
+    use_bundled_translations()
     dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, text="有文件无法打印")
     dlg.format_secondary_text(detail)
     if remaining:
@@ -1046,6 +1057,7 @@ def show_options_dialog(pdfs, current_opts, work_dir, notes=()):
         import gi
         gi.require_version("Gtk", "3.0")
         from gi.repository import Gdk, Gtk, GLib
+        use_bundled_translations()
     except (ImportError, ValueError) as e:
         print(f"[batch-print-pdf] GTK 不可用 ({e}), 跳过选项对话框", file=sys.stderr)
         return current_opts, None

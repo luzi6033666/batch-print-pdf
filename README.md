@@ -58,6 +58,9 @@ deepin / UOS 上的小工具：在文件管理器里多选 PDF、OFD 和图片�
 ./packaging/build-linglong.sh 输出目录
 ```
 
+`packaging/linglong/gtk30-zh_CN.mo` 是 GTK 3.24.41 的中文翻译（LGPL-2.1+），取自 deepin 25 的
+`libgtk-3-common`。玲珑的基础环境里没有这份翻译，不带上打印对话框就是英文。
+
 测试：`python3 -m unittest discover tests`
 
 ## 许可
