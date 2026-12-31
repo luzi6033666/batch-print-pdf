@@ -1,5 +1,5 @@
 Package: batch-print-pdf
-Version: 1.4.0
+Version: 1.5.0
 Section: utils
 Priority: optional
 Architecture: all
@@ -12,8 +12,8 @@ Description: Print many PDF, OFD and image files in one go
  With" menu, and print them all from a single dialog.
  .
  Pages are scaled and rotated to fit A4, with a preview before printing. Two
- pages (such as invoices) can share one sheet. Double-sided printing works
- with and without an automatic duplexer, and copies, black-and-white and
- layout settings can be saved as presets.
+ invoices or four train tickets can share one sheet. Double-sided printing
+ works with and without an automatic duplexer, and copies, black-and-white
+ and layout settings can be saved as presets.
  .
  Run batch-print-pdf --help for the command line options.

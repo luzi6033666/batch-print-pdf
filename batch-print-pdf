@@ -11,6 +11,7 @@ batch-print-pdf: 批量打印 PDF 工具
     --fit a4-landscape       全部输出到 A4 横纸 (内容铺满)
     --fit a4-portrait        全部输出到 A4 竖纸 (内容铺满, 默认)
     --fit a4-2up             A4 竖纸, 每张纸印上下两页 (适合发票)
+    --fit a4-4up             A4 横纸, 每张纸印四页, 两行两列 (适合火车票等小票)
     --fit none               不重排版, 保持原始页面尺寸
                              (注意: 各 PDF 尺寸不一时打印机驱动可能裁切)
     --fit-mode contain|cover  缩放策略: contain (默认) 完整显示, 页面完整留白;
@@ -49,7 +50,7 @@ GUI 行为:
 
 行为:
     OFD/图片转成 PDF -> [选项对话框 + 预览] -> 逐份重排到 A4 -> 合并 -> 插空白页
-    -> [两页拼一张] -> [黑白/转图片] -> 弹 GTK 打印对话框 -> 送打印机
+    -> [两页或四页拼一张] -> [黑白/转图片] -> 弹 GTK 打印对话框 -> 送打印机
 """
 import locale
 import math
@@ -63,12 +64,18 @@ import shutil
 # A4 in PostScript points (1/72 inch). Portrait 595 x 842, Landscape 842 x 595.
 A4_PORTRAIT = (595.0, 842.0)
 A4_LANDSCAPE = (842.0, 595.0)
-HALF_A4 = (595.0, 421.0)  # 一张 A4 竖纸上下两半中的一半
+
+# 几页拼一张: 纸张, 列数, 行数, 每格四周留白. 小票的内容常常顶到页边, 四页拼一张时
+# 留 12pt (约 4mm), 免得落在打印机印不到的边缘.
+SHEET_LAYOUTS = {
+    "a4-2up": (A4_PORTRAIT, 1, 2, 0),
+    "a4-4up": (A4_LANDSCAPE, 2, 2, 12),
+}
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp")
 INPUT_EXTS = (".pdf", ".ofd") + IMAGE_EXTS
 IMAGE_DPI = 300
-FIT_CHOICES = ("a4-landscape", "a4-portrait", "a4-2up", "none")
+FIT_CHOICES = ("a4-landscape", "a4-portrait", "a4-2up", "a4-4up", "none")
 
 # ofd2pdf.py 装在 <prefix>/share/batch-print-pdf; 直接从源码目录运行时用旁边那份
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -476,30 +483,45 @@ def repaginate_per_file_v3(pdfs, work_dir, paper_orientation, content_orientatio
     return out_paths
 
 
-# ---------------------- 两页拼一张 / 黑白 / 转图片 ----------------------
+# ---------------------- 几页拼一张 / 黑白 / 转图片 ----------------------
 
-def two_per_sheet(in_path, out_path):
-    """把半张 A4 大小的页面两两拼到 A4 竖纸上, 左右两边各留一小段裁切标记."""
+def cell_size(layout):
+    """拼版时每一页要先排成多大."""
+    (sheet_w, sheet_h), cols, rows, margin = layout
+    return sheet_w / cols - 2 * margin, sheet_h / rows - 2 * margin
+
+
+def pages_per_sheet(in_path, out_path, layout):
+    """把 cell_size 大小的页面先左右、后上下拼到一张纸上, 并画出裁切标记."""
     import cairo
     doc = open_pdf(in_path)
-    sheet_w, sheet_h = A4_PORTRAIT
+    (sheet_w, sheet_h), cols, rows, margin = layout
+    cell_w, cell_h = cell_size(layout)
     surface = cairo.PDFSurface(out_path, sheet_w, sheet_h)
     cr = cairo.Context(surface)
     total = doc.get_n_pages()
-    for first in range(0, total, 2):
-        for k in range(first, min(first + 2, total)):
+    for first in range(0, total, cols * rows):
+        for k in range(first, min(first + cols * rows, total)):
+            row, col = divmod(k - first, cols)
             cr.save()
-            cr.translate(0, (k - first) * sheet_h / 2)
-            cr.rectangle(0, 0, sheet_w, sheet_h / 2)
+            cr.translate(col * sheet_w / cols + margin, row * sheet_h / rows + margin)
+            cr.rectangle(0, 0, cell_w, cell_h)
             cr.clip()
             doc.get_page(k).render_for_printing(cr)
             cr.restore()
         cr.save()
         cr.set_source_rgb(0.6, 0.6, 0.6)
         cr.set_line_width(0.5)
-        for x in (12, sheet_w - 26):
-            cr.move_to(x, sheet_h / 2)
-            cr.line_to(x + 14, sheet_h / 2)
+        for row in range(1, rows):
+            y = row * sheet_h / rows
+            for x in (12, sheet_w - 26):
+                cr.move_to(x, y)
+                cr.line_to(x + 14, y)
+        for col in range(1, cols):
+            x = col * sheet_w / cols
+            for y in (12, sheet_h - 26):
+                cr.move_to(x, y)
+                cr.line_to(x, y + 14)
         cr.stroke()
         cr.restore()
         cr.show_page()
@@ -555,7 +577,7 @@ def build_output(pdfs, opts, work_dir):
     content_orient = opts.get("content_orient_dict") or {}
     if opts["content_orient_raw"]:
         content_orient = parse_content_orient_list(opts["content_orient_raw"], pdfs)
-    two_up = opts["fit"] == "a4-2up"
+    layout = SHEET_LAYOUTS.get(opts["fit"])
 
     # Step 1: 逐份重排到统一尺寸 (除非 --fit none), 再合并
     if opts["fit"] == "none":
@@ -563,10 +585,10 @@ def build_output(pdfs, opts, work_dir):
     else:
         parts = repaginate_per_file_v3(
             pdfs, td,
-            paper_orientation="landscape" if opts["fit"] == "a4-landscape" else "portrait",
+            paper_orientation="landscape" if opts["fit"] in ("a4-landscape", "a4-4up") else "portrait",
             content_orientations=content_orient,
             fit_mode=opts["fit_mode"],
-            target=HALF_A4 if two_up else None,
+            target=cell_size(layout) if layout else None,
         )
     if len(parts) == 1:
         current = parts[0]
@@ -576,9 +598,9 @@ def build_output(pdfs, opts, work_dir):
         print(f"[batch-print-pdf] 合并完成 ({tool})")
 
     # Step 2: 插空白页. 先 duplex 补页, 再按补页后的页号手动插 (跟界面和文档的说明一致)
-    # 两页拼一张是为了省纸, 不用每份都从新的一张开始
+    # 几页拼一张是为了省纸, 不用每份都从新的一张开始
     passes = []
-    if opts["duplex"] and len(pdfs) > 1 and not two_up:
+    if opts["duplex"] and len(pdfs) > 1 and not layout:
         passes.append(("duplex", compute_duplex_positions([count_pages(p) for p in pdfs])))
     if opts["insert_blank_after_raw"]:
         passes.append(("manual", parse_position_list(opts["insert_blank_after_raw"])))
@@ -592,9 +614,9 @@ def build_output(pdfs, opts, work_dir):
         else:
             print(f"[batch-print-pdf] WARN: 未插入空白页 ({name}): {positions}", file=sys.stderr)
 
-    if two_up:
+    if layout:
         sheets = os.path.join(td, "sheets.pdf")
-        two_per_sheet(current, sheets)
+        pages_per_sheet(current, sheets, layout)
         current = sheets
     if opts["gray"] or opts["as_image"]:
         final = os.path.join(td, "final.pdf")
@@ -893,6 +915,8 @@ PRESET_KEYS = ("fit", "fit_mode", "duplex", "manual_duplex", "gray", "as_image",
 BUILTIN_PRESETS = {
     "发票: 一张纸印两页": {"fit": "a4-2up", "fit_mode": "contain", "duplex": False,
                      "manual_duplex": False, "gray": False, "as_image": False, "copies": 1},
+    "火车票: 一张纸印四页": {"fit": "a4-4up", "fit_mode": "contain", "duplex": False,
+                      "manual_duplex": False, "gray": False, "as_image": False, "copies": 1},
     "文档: 竖纸双面黑白": {"fit": "a4-portrait", "fit_mode": "contain", "duplex": True,
                      "manual_duplex": False, "gray": True, "as_image": False, "copies": 1},
 }
@@ -1196,6 +1220,7 @@ def show_options_dialog(pdfs, current_opts, work_dir, notes=()):
         ("a4-landscape", "A4 横纸"),
         ("a4-portrait", "A4 竖纸"),
         ("a4-2up", "A4 竖纸, 每张印上下两页 (发票)"),
+        ("a4-4up", "A4 横纸, 每张印四页 (火车票等小票)"),
         ("none", "保持原尺寸 (尺寸不一时可能被裁切)")])
     fit_mode = radio_group("缩放", [
         ("contain", "完整显示, 四周可能留白"),

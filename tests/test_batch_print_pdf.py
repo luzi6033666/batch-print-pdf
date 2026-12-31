@@ -101,6 +101,18 @@ class Layout(unittest.TestCase):
         self.assertEqual(pixel(out, 0, .5, .75), (255, 0, 0))
         self.assertEqual(pixel(out, 1, .5, .75), (255, 255, 255))
 
+    def test_four_per_sheet(self):
+        out = self.build([[(600, 400)]] * 6, "--fit", "a4-4up")
+        doc = bpp.open_pdf(out)
+        self.assertEqual(doc.get_n_pages(), 2)
+        self.assertEqual(tuple(round(v) for v in doc.get_page(0).get_size()), (842, 595))
+        for x in (.25, .75):
+            for y in (.25, .75):
+                self.assertEqual(pixel(out, 0, x, y), (255, 0, 0))
+        self.assertEqual(pixel(out, 0, .005, .25), (255, 255, 255))
+        self.assertEqual(pixel(out, 1, .75, .25), (255, 0, 0))
+        self.assertEqual(pixel(out, 1, .25, .75), (255, 255, 255))
+
     def test_gray(self):
         for extra in ([], ["--as-image"]):
             r, g, b = pixel(self.build([[(400, 600)]], "--fit", "a4-portrait", "--gray", *extra), 0, .5, .5)
